@@ -30,7 +30,6 @@ uint8_t             temperature             = 25;
 const int           _clear_cycle_time       = 12;
 static int          s_lcd_pclk_mhz          = 20;
 static int          s_lcd_pclk_default_mhz  = 20;
-static const int    EPDIY_LCD_PCLK_MIN_MHZ  = EPDIY_GC16_STABLE_LCD_PCLK_MHZ;
 static const int    EPDIY_LCD_PCLK_STEP_MHZ = 2;
 static std::atomic<bool> s_16_grayscale_enabled{EPDIY_ENABLE_16_GRAYSCALE};
 // 预先映射全部 8 位颜色，复制像素时直接查表，避免每帧重复计算黑白或灰阶值。
@@ -290,8 +289,8 @@ static bool epdiy_init_async_worker() {
 static bool epdiy_reduce_lcd_pclk_after_underrun(const char* stage) {
 #ifdef CONFIG_IDF_TARGET_ESP32S3
   int next_pclk = s_lcd_pclk_mhz - EPDIY_LCD_PCLK_STEP_MHZ;
-  if (next_pclk < EPDIY_LCD_PCLK_MIN_MHZ) {
-    next_pclk = EPDIY_LCD_PCLK_MIN_MHZ;
+  if (next_pclk < EPDIY_LCD_PCLK_FALLBACK_MIN_MHZ) {
+    next_pclk = EPDIY_LCD_PCLK_FALLBACK_MIN_MHZ;
   }
   if (next_pclk != s_lcd_pclk_mhz) {
     s_lcd_pclk_mhz = next_pclk;
