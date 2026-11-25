@@ -1130,12 +1130,28 @@ bool epdiy_auto_poweron() {
   return true;
 #endif
 }
-void epdiy_lock_poweron() {
+// Keep the panel powered across paints. Retry a bounded number of times: an
+// unbounded loop would hold the update lock forever on a failed PMIC and block
+// every GUI flush. epd_poweron() itself retries internally (worst case ~7 s),
+// so 3 attempts stay near 21 s, below the 30 s task watchdog of a blocked GUI.
+// On failure stay unlocked; later paints fall back to per-update power on.
+bool epdiy_lock_poweron() {
   epdiy_update_guard guard;
   int64_t start = esp_timer_get_time();
 #ifdef CONFIG_IDF_TARGET_ESP32S3
-  while (!epd_poweron()) {
+  bool powered = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (epd_poweron()) {
+      powered = true;
+      break;
+    }
     vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (!powered) {
+    ESP_LOGE(TAG, "epdiy_lock_poweron failed %d times after %lld ms",
+             3,
+             (esp_timer_get_time() - start) / 1000);
+    return false;
   }
 #else
   epd_poweron();
@@ -1143,6 +1159,7 @@ void epdiy_lock_poweron() {
   ESP_LOGW(TAG, "epdiy_lock_poweron cost %lld ms",
            (esp_timer_get_time() - start) / 1000);
   _is_locking_poweron = true;
+  return true;
 }
 void epdiy_unlock_poweron() {
   epdiy_update_guard guard;

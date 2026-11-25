@@ -98,7 +98,8 @@ bool epdiy_check_pause();
  * @brief lock on poweron, for continue painting
  */
 bool epdiy_auto_poweron();
-void epdiy_lock_poweron();
+// Returns false when the panel could not be powered; the lock is not held then.
+bool epdiy_lock_poweron();
 void epdiy_unlock_poweron();
 bool epdiy_is_locking_poweron();
 
