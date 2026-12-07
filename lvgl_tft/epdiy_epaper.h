@@ -83,6 +83,10 @@ void set_epdiy_flush_type_cb(epdiy_flush_type_cb_t cb);
 void epdiy_set_16_grayscale_enabled(bool enabled);
 bool epdiy_is_16_grayscale_enabled();
 
+/* Clear fading pixels in this UI-owned area before drawing the same frame.
+ * Zero width/height disables it. The caller releases the area when leaving. */
+void epdiy_set_local_clean_area(EpdRect area);
+
 /* refresh all screen */
 void epdiy_repaint_all();
 

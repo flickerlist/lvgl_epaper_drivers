@@ -11,6 +11,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <time.h>
 #include <vector>
@@ -36,6 +37,8 @@ static std::atomic<bool> s_16_grayscale_enabled{EPDIY_ENABLE_16_GRAYSCALE};
 static uint8_t      s_mono_gray4_lut[256];
 static uint8_t      s_gc16_gray4_lut[256];
 static bool         s_gray4_luts_initialized = false;
+// Accessed under the update lock; copied into each submitted physical frame.
+static EpdRect      s_local_clean_area = {0, 0, 0, 0};
 
 epdiy_flush_type_cb_t _epdiy_flush_type_cb;
 TaskHandle_t          _paint_task_handle;
@@ -101,6 +104,7 @@ static const enum EpdDrawError EPDIY_DRAW_POWER_ON_FAILED =
 typedef struct {
   uint64_t             job_id;
   EpdRect              area;
+  EpdRect              clean_area;
   bool                 repaint_all;
   bool                 repaint_all_after;
   epdiy_async_flush_completion_t completion;
@@ -470,6 +474,41 @@ static EpdRect epdiy_merge_area(EpdRect first, EpdRect second) {
   return merged;
 }
 
+void epdiy_set_local_clean_area(EpdRect area) {
+  epdiy_update_guard guard;
+  if (area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0 ||
+      area.x > epd_rotated_display_width() - area.width ||
+      area.y > epd_rotated_display_height() - area.height)
+    area = {0, 0, 0, 0};
+  s_local_clean_area = area;
+}
+
+// Compare before overwriting the framebuffer. Only lighter pixels need erasure;
+// identical frames and new dark ink do not trigger a cleaning flash.
+static EpdRect epdiy_find_local_clean_area(EpdRect area, const lv_color_t* pixels) {
+  EpdRect result = {0, 0, 0, 0};
+  if (!epdiy_area_is_valid(s_local_clean_area) || !framebuffer)
+    return result;
+  const int left = std::max(area.x, s_local_clean_area.x);
+  const int top = std::max(area.y, s_local_clean_area.y);
+  const int right = std::min(area.x + area.width,
+                            s_local_clean_area.x + s_local_clean_area.width);
+  const int bottom = std::min(area.y + area.height,
+                             s_local_clean_area.y + s_local_clean_area.height);
+  const int stride = epd_rotated_display_width() / 2;
+  for (int y = top; y < bottom; ++y) {
+    for (int x = left; x < right; ++x) {
+      const auto previous = (framebuffer[y * stride + x / 2] >> ((x & 1) * 4)) & 15;
+      const auto next = epdiy_color_to_gray4(pixels[(y - area.y) * area.width + x - area.x]);
+      if (next > previous) {
+        const EpdRect pixel = {x, y, 1, 1};
+        result = epdiy_area_is_valid(result) ? epdiy_merge_area(result, pixel) : pixel;
+      }
+    }
+  }
+  return result;
+}
+
 static void
 epdiy_log_area(const char* prefix, const char* stage, EpdRect area) {
   ESP_LOGW(TAG, "%s %s area x=%d y=%d w=%d h=%d", stage ? stage : "update",
@@ -684,7 +723,8 @@ void buf_copy_to_framebuffer(EpdRect image_area, const lv_color_t* image_data) {
 static int32_t epdiy_execute_physical_update(
   EpdRect update_area,
   bool repaint_all,
-  bool repaint_all_after) {
+  bool repaint_all_after,
+  EpdRect clean_area = {0, 0, 0, 0}) {
   int32_t draw_error = EPD_DRAW_SUCCESS;
 #if CONFIG_PM_ENABLE
   ESP_ERROR_CHECK(esp_pm_lock_acquire(epdiy_pm_lock));
@@ -698,6 +738,10 @@ static int32_t epdiy_execute_physical_update(
     bool did_poweron = epdiy_prepare_update_area(
       update_area, &update_area, &clear_count, "partial update", 0);
     if (did_poweron) {
+      // Use the existing white reset inside this frame's power/ownership window.
+      // A pending full clear already covers this area and must not run twice.
+      if (clear_count == 0 && epdiy_area_is_valid(clean_area))
+        epdiy_clear_to_white_locked(clean_area, 1, _clear_cycle_time);
       auto err = epdiy_update_prepared_area(update_area, "partial update",
                                             clear_count);
       draw_error = (int32_t)err;
@@ -707,6 +751,8 @@ static int32_t epdiy_execute_physical_update(
           err, "partial update");
       }
     } else {
+      if (epdiy_area_is_valid(clean_area))
+        epdiy_mark_pending_update(update_area, "local clean", 1);
       draw_error = (int32_t)EPDIY_DRAW_POWER_ON_FAILED;
     }
 
@@ -739,7 +785,7 @@ static void epdiy_async_worker_task(void* arg) {
 
     epdiy_take_update_lock(portMAX_DELAY);
     job.completion.draw_error = epdiy_execute_physical_update(
-      job.area, job.repaint_all, job.repaint_all_after);
+      job.area, job.repaint_all, job.repaint_all_after, job.clean_area);
     epdiy_give_update_lock();
     // 记录物理完成时间供骨架帧排序使用，不采集阶段耗时。
     job.completion.completed_at_us = esp_timer_get_time();
@@ -844,6 +890,11 @@ void epdiy_flush(lv_disp_drv_t*   drv,
 
   epdiy_take_update_lock(portMAX_DELAY);
 
+  static EpdRect frame_clean_area = {0, 0, 0, 0};
+  const auto clean_area = epdiy_find_local_clean_area(update_area, color_map);
+  if (epdiy_area_is_valid(clean_area))
+    frame_clean_area = epdiy_area_is_valid(frame_clean_area) ?
+      epdiy_merge_area(frame_clean_area, clean_area) : clean_area;
   buf_copy_to_framebuffer(update_area, color_map);
 
   // 合并本帧各个 LVGL 分块的区域和刷新类型，仅在最后一个分块提交物理任务。
@@ -881,6 +932,7 @@ void epdiy_flush(lv_disp_drv_t*   drv,
         job.job_id = s_async_next_job_id++;
       }
       job.area              = update_area;
+      job.clean_area        = frame_clean_area;
       job.repaint_all       = has_paint_all;
       job.repaint_all_after = has_paint_all_after;
       job.completion.job_id = job.job_id;
@@ -908,6 +960,7 @@ void epdiy_flush(lv_disp_drv_t*   drv,
         x2 = y2             = -1;
         has_paint_all       = false;
         has_paint_all_after = false;
+        frame_clean_area    = {0, 0, 0, 0};
         epdiy_give_update_lock();
         lv_disp_flush_ready(drv);
 
@@ -925,13 +978,14 @@ void epdiy_flush(lv_disp_drv_t*   drv,
 
     lv_disp_flush_ready(drv);
     epdiy_execute_physical_update(update_area, has_paint_all,
-                                  has_paint_all_after);
+                                  has_paint_all_after, frame_clean_area);
 
     // reset update boundary
     x1 = y1 = 65535;
     x2 = y2             = -1;
     has_paint_all       = false;
     has_paint_all_after = false;
+    frame_clean_area    = {0, 0, 0, 0};
     epdiy_give_update_lock();
   #ifdef CONFIG_FL_V4_MENU_FEEDBACK_ASYNC_FLUSH
     if (owns_framebuffer_slot) {
